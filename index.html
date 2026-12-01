@@ -221,6 +221,12 @@ body{background:#0a0a0f;color:#e2e8f0;font-family:'Inter',system-ui,sans-serif;o
     <span>Último: <b id="lastUpdate">--</b></span>
   </div>
   <input type="text" class="search" id="search" placeholder="Buscar...">
+  <select id="graphRange" class="search" style="width:auto;cursor:pointer" title="Logs que entran al graph">
+    <option value="7">7 días</option>
+    <option value="30" selected>30 días</option>
+    <option value="90">90 días</option>
+    <option value="0">Todo</option>
+  </select>
   <div class="filters">
     <button class="filter-btn active" data-filter="all" style="--c:#e2e8f0">Todos</button>
     <button class="filter-btn active" data-filter="user" style="--c:#60a5fa">User</button>
@@ -320,7 +326,7 @@ body{background:#0a0a0f;color:#e2e8f0;font-family:'Inter',system-ui,sans-serif;o
   </div>
 </div>
 
-<svg id="graph" class="tab-view active"></svg>
+<canvas id="graph" class="tab-view active"></canvas>
 <div id="graph3d" class="tab-view" style="background:#000010"></div>
 <div id="graphModeToggle" style="position:fixed;bottom:14px;left:50%;transform:translateX(-50%);z-index:100;background:rgba(0,0,0,0.65);backdrop-filter:blur(10px);border:1px solid rgba(255,255,255,0.1);padding:5px;border-radius:24px;display:none;gap:0">
   <button id="graphMode2D" class="active" style="background:rgba(255,107,107,0.2);border:none;color:#ff6b6b;padding:6px 16px;font-size:11px;font-weight:600;cursor:pointer;border-radius:18px;font-family:inherit;letter-spacing:0.3px">2D</button>
@@ -626,43 +632,135 @@ const COLORS = {
 let allNodes = [];
 let allLinks = [];
 let activeFilters = new Set(['user','assistant','system','memory','reflection','skill','preference','insight','proposal']);
-let simulation, svg, g, link, node, labels;
+let simulation;
 let lastConvId = 0;
 
-const width = window.innerWidth;
-const height = window.innerHeight;
+// Graph 2D en canvas (25/10/2026, pedido de Bruno msg 9699): con ~12k logs el SVG
+// movía más de 25 mil elementos del DOM por cuadro. Ahora un solo dibujo por cuadro,
+// con d3-force para la física y d3-zoom/d3-drag sobre el canvas.
+let width = window.innerWidth;
+let height = window.innerHeight;
+const canvas = document.getElementById('graph');
+const ctx = canvas.getContext('2d');
+let dpr = window.devicePixelRatio || 1;
+let transform = d3.zoomIdentity;
+let visNodes = [], visLinks = [];
+let highlightSet = null, highlightTimer = null;
+let nodeById = new Map();
+let drawPending = false;
 
-// Setup SVG
-svg = d3.select('#graph').attr('width', width).attr('height', height);
-g = svg.append('g');
-
-// Zoom
-const zoom = d3.zoom().scaleExtent([0.1, 8]).on('zoom', e => g.attr('transform', e.transform));
-svg.call(zoom);
-
-// Arrow marker
-svg.append('defs').append('marker')
-  .attr('id','arrow').attr('viewBox','0 0 10 10').attr('refX',20).attr('refY',5)
-  .attr('markerWidth',4).attr('markerHeight',4).attr('orient','auto')
-  .append('path').attr('d','M 0 0 L 10 5 L 0 10 z').attr('fill','#333');
-
-// Simulation
-simulation = d3.forceSimulation()
-  .force('link', d3.forceLink().id(d => d.id).distance(80).strength(0.3))
-  .force('charge', d3.forceManyBody().strength(-200))
-  .force('center', d3.forceCenter(width/2, height/2))
-  .force('collision', d3.forceCollide().radius(d => d.r + 5))
-  .on('tick', ticked);
-
-link = g.append('g').selectAll('line');
-node = g.append('g').selectAll('circle');
-labels = g.append('g').selectAll('text');
-
-function ticked() {
-  link.attr('x1',d=>d.source.x).attr('y1',d=>d.source.y).attr('x2',d=>d.target.x).attr('y2',d=>d.target.y);
-  node.attr('cx',d=>d.x).attr('cy',d=>d.y);
-  labels.attr('x',d=>d.x).attr('y',d=>d.y-d.r-4);
+function sizeCanvas() {
+  width = window.innerWidth; height = window.innerHeight;
+  dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr);
+  canvas.style.width = width + 'px'; canvas.style.height = height + 'px';
+  requestDraw();
 }
+
+function requestDraw() {
+  if (drawPending) return;
+  drawPending = true;
+  requestAnimationFrame(draw);
+}
+
+function draw() {
+  drawPending = false;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+  ctx.translate(transform.x, transform.y);
+  ctx.scale(transform.k, transform.k);
+  // Solo lo que está a la vista
+  const x0 = -transform.x / transform.k - 20, y0 = -transform.y / transform.k - 20;
+  const x1 = (width - transform.x) / transform.k + 20, y1 = (height - transform.y) / transform.k + 20;
+  const inView = d => d.x >= x0 && d.x <= x1 && d.y >= y0 && d.y <= y1;
+  const hl = highlightSet;
+  const linkOn = l => hl.has(l.source.id) && hl.has(l.target.id);
+
+  ctx.lineWidth = 0.5;
+  ctx.strokeStyle = '#1a1a2e';
+  ctx.globalAlpha = hl ? 0.03 : 1;
+  ctx.beginPath();
+  for (const l of visLinks) {
+    const s = l.source, d = l.target;
+    if (s.x === undefined || (hl && linkOn(l))) continue;
+    if (!inView(s) && !inView(d)) continue;
+    ctx.moveTo(s.x, s.y); ctx.lineTo(d.x, d.y);
+  }
+  ctx.stroke();
+  if (hl) {
+    ctx.globalAlpha = 0.6; ctx.strokeStyle = '#64748b';
+    ctx.beginPath();
+    for (const l of visLinks) if (linkOn(l)) { ctx.moveTo(l.source.x, l.source.y); ctx.lineTo(l.target.x, l.target.y); }
+    ctx.stroke();
+  }
+
+  for (const d of visNodes) {
+    if (d.x === undefined || !inView(d)) continue;
+    ctx.globalAlpha = hl ? (hl.has(d.id) ? 1 : 0.1) : (d.opacity || 0.8);
+    ctx.fillStyle = d.color || (d.color = getNodeColor(d));
+    ctx.beginPath(); ctx.arc(d.x, d.y, d.r, 0, 2 * Math.PI); ctx.fill();
+  }
+
+  ctx.font = '600 9px Inter, system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#64748b';
+  for (const d of visNodes) {
+    if ((d.group !== 'channel' && d.group !== 'topic') || d.x === undefined || !inView(d)) continue;
+    ctx.globalAlpha = hl ? (hl.has(d.id) ? 1 : 0.1) : 1;
+    ctx.fillText(d.label, d.x, d.y - d.r - 4);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function nodeAt(evt) {
+  const [px, py] = d3.pointer(evt, canvas);
+  const [x, y] = transform.invert([px, py]);
+  let best = null, bestD = Infinity;
+  for (const d of visNodes) {
+    if (d.x === undefined) continue;
+    const dx = d.x - x, dy = d.y - y, dist = dx * dx + dy * dy, rr = (d.r + 3 / transform.k) ** 2;
+    if (dist <= rr && dist < bestD) { best = d; bestD = dist; }
+  }
+  return best;
+}
+
+// La colisión solo trabaja con los nodos grandes (hubs, skills, memorias): los logs
+// chicos son la mayoría y no hace falta separarlos.
+function collideBigOnly(force) {
+  const f = alpha => force(alpha);
+  f.initialize = (nodes, random) => force.initialize(nodes.filter(n => n.r >= 9), random);
+  return f;
+}
+
+// Física: sin flechas, colisión solo para los nodos grandes y una simulación que se
+// asienta rápido y se frena sola (alphaMin) en vez de quedar moviéndose.
+simulation = d3.forceSimulation()
+  .force('link', d3.forceLink().id(d => d.id).distance(60).strength(0.25))
+  .force('charge', d3.forceManyBody().strength(-90).theta(1.5).distanceMax(300))
+  .force('center', d3.forceCenter(width/2, height/2))
+  .force('collision', collideBigOnly(d3.forceCollide().radius(d => d.r + 4).iterations(1)))
+  .alphaDecay(0.045)
+  .velocityDecay(0.5)
+  .alphaMin(0.005)
+  .on('tick', requestDraw);
+
+const zoom = d3.zoom().scaleExtent([0.05, 8]).on('zoom', e => { transform = e.transform; requestDraw(); });
+d3.select(canvas)
+  .call(d3.drag()
+    .container(canvas)
+    .subject(e => nodeAt(e.sourceEvent || e))
+    .on('start', dragStart).on('drag', dragging).on('end', dragEnd))
+  .call(zoom);
+
+canvas.addEventListener('mousemove', e => {
+  const d = nodeAt(e);
+  canvas.style.cursor = d ? 'pointer' : 'default';
+  if (d) showTooltip(e, d); else hideTooltip();
+});
+canvas.addEventListener('mouseleave', hideTooltip);
+canvas.addEventListener('click', e => { const d = nodeAt(e); if (d) highlightConnected(d); });
+
+sizeCanvas();
 
 function getNodeColor(d) {
   if (d.group === 'memory') return COLORS[d.subtype] || COLORS.memory;
@@ -682,15 +780,18 @@ function getNodeRadius(d) {
 
 function truncate(s, n) { return s && s.length > n ? s.slice(0, n) + '...' : s; }
 
-function updateGraph() {
+function updateGraph(gentle) {
   const searchTerm = document.getElementById('search').value.toLowerCase();
 
   const showHeartbeats = activeFilters.has('heartbeat');
   const showEmailChecks = activeFilters.has('email-cron');
   const isHeartbeat = n => n.subtype === 'heartbeat' || (n.group === 'system' && /^heartbeat\b/i.test(n.content || ''));
   const isEmailCheck = n => n.subtype === 'email-cron' || (n.group === 'system' && /^email check\b/i.test(n.content || ''));
+  const rangeDays = +(document.getElementById('graphRange').value || 0);
+  const cutoff = rangeDays ? Date.now() - rangeDays * 86400000 : 0;
   let filteredNodes = allNodes.filter(n => {
     if (n.group === 'channel' || n.group === 'topic') return true;
+    if (cutoff && n.ts && n.ts < cutoff) return false;
     if (!activeFilters.has(n.group)) return false;
     if (!showHeartbeats && isHeartbeat(n)) return false;
     if (!showEmailChecks && isEmailCheck(n)) return false;
@@ -701,39 +802,13 @@ function updateGraph() {
   const nodeIds = new Set(filteredNodes.map(n => n.id));
   let filteredLinks = allLinks.filter(l => nodeIds.has(l.source.id||l.source) && nodeIds.has(l.target.id||l.target));
 
-  // Update links
-  link = link.data(filteredLinks, d => d.source.id+'-'+d.target.id);
-  link.exit().remove();
-  link = link.enter().append('line')
-    .attr('stroke','#1a1a2e').attr('stroke-width',0.5).attr('marker-end','url(#arrow)')
-    .merge(link);
-
-  // Update nodes
-  node = node.data(filteredNodes, d => d.id);
-  node.exit().remove();
-  const nodeEnter = node.enter().append('circle')
-    .attr('r', d => d.r)
-    .attr('fill', d => getNodeColor(d))
-    .attr('opacity', d => d.opacity || 0.8)
-    .attr('stroke', 'none')
-    .attr('cursor', 'pointer')
-    .call(d3.drag().on('start',dragStart).on('drag',dragging).on('end',dragEnd))
-    .on('mouseover', showTooltip)
-    .on('mouseout', hideTooltip)
-    .on('click', (e,d) => highlightConnected(d));
-  node = nodeEnter.merge(node);
-
-  // Update labels (only for hub nodes)
-  labels = labels.data(filteredNodes.filter(n => n.group==='channel'||n.group==='topic'), d => d.id);
-  labels.exit().remove();
-  labels = labels.enter().append('text')
-    .attr('text-anchor','middle').attr('font-size','9px').attr('fill','#64748b').attr('font-weight','600')
-    .text(d => d.label)
-    .merge(labels);
-
+  visNodes = filteredNodes;
+  visLinks = filteredLinks;
   simulation.nodes(filteredNodes);
   simulation.force('link').links(filteredLinks);
-  simulation.alpha(0.3).restart();
+  // Un log nuevo solo empuja un poco; filtrar o buscar reacomoda más
+  simulation.alpha(gentle ? 0.05 : 0.3).restart();
+  requestDraw();
 
   document.getElementById('nodeCount').textContent = filteredNodes.length;
   document.getElementById('linkCount').textContent = filteredLinks.length;
@@ -759,20 +834,15 @@ function highlightConnected(d) {
     if (sid === d.id) connected.add(tid);
     if (tid === d.id) connected.add(sid);
   });
-  node.attr('opacity', n => connected.has(n.id) ? 1 : 0.1);
-  link.attr('opacity', l => connected.has(l.source.id||l.source) && connected.has(l.target.id||l.target) ? 0.6 : 0.03);
-  labels.attr('opacity', n => connected.has(n.id) ? 1 : 0.1);
-
-  setTimeout(() => {
-    node.attr('opacity', 0.8);
-    link.attr('opacity', 1);
-    labels.attr('opacity', 1);
-  }, 3000);
+  highlightSet = connected;
+  requestDraw();
+  clearTimeout(highlightTimer);
+  highlightTimer = setTimeout(() => { highlightSet = null; requestDraw(); }, 3000);
 }
 
-function dragStart(e,d) { if(!e.active)simulation.alphaTarget(0.3).restart(); d.fx=d.x;d.fy=d.y; }
-function dragging(e,d) { d.fx=e.x;d.fy=e.y; }
-function dragEnd(e,d) { if(!e.active)simulation.alphaTarget(0); d.fx=null;d.fy=null; }
+function dragStart(e) { if(!e.active)simulation.alphaTarget(0.3).restart(); const d=e.subject; d.fx=d.x; d.fy=d.y; }
+function dragging(e) { const [x,y]=transform.invert(d3.pointer(e, canvas)); e.subject.fx=x; e.subject.fy=y; }
+function dragEnd(e) { if(!e.active)simulation.alphaTarget(0); e.subject.fx=null; e.subject.fy=null; }
 
 // Extract keywords for topic nodes
 function extractTopics(text) {
@@ -806,6 +876,7 @@ function buildGraph(conversations, memories, reflections, skills, preferences, i
       id, label: truncate(c.content, 40), group: c.role,
       content: c.content, r: getNodeRadius({group:c.role}),
       time: new Date(c.timestamp).toLocaleString('es-UY'),
+      ts: new Date(c.timestamp).getTime(),
       subtype: c.channel
     });
 
@@ -941,6 +1012,7 @@ function buildGraph(conversations, memories, reflections, skills, preferences, i
 
   allNodes = Array.from(nodeMap.values());
   allLinks = links;
+  nodeById = nodeMap;
   updateGraph();
 }
 
@@ -978,16 +1050,46 @@ async function fetchData() {
   }
 }
 
+// Logs nuevos que llegan por el poll: se suman al graph sin rearmarlo ni reiniciar la animación
+function addConversations(convs) {
+  for (const c of convs) {
+    const id = 'conv_' + c.id;
+    if (nodeById.has(id)) continue;
+    const chId = 'ch_' + (c.channel || 'system');
+    const anchor = nodeById.get('conv_' + (c.id - 1)) || nodeById.get(chId);
+    const n = {
+      id, label: truncate(c.content, 40), group: c.role,
+      content: c.content, r: getNodeRadius({group: c.role}),
+      time: new Date(c.timestamp).toLocaleString('es-UY'),
+      ts: new Date(c.timestamp).getTime(),
+      subtype: c.channel
+    };
+    if (anchor && anchor.x !== undefined) { n.x = anchor.x + (Math.random() - 0.5) * 30; n.y = anchor.y + (Math.random() - 0.5) * 30; }
+    nodeById.set(id, n); allNodes.push(n);
+    if (nodeById.has(chId)) allLinks.push({source: chId, target: id});
+    if (nodeById.has('conv_' + (c.id - 1))) allLinks.push({source: 'conv_' + (c.id - 1), target: id});
+    extractTopics(c.content).forEach(tp => {
+      const tid = 'topic_' + tp;
+      if (!nodeById.has(tid)) { const tn = {id: tid, label: tp, group: 'topic', r: 12, content: 'Topic: ' + tp}; nodeById.set(tid, tn); allNodes.push(tn); }
+      allLinks.push({source: tid, target: id});
+    });
+  }
+}
+
 // Poll for new data
 async function pollUpdates() {
   try {
-    const res = await fetch(API+'/conversation/recent?limit=5').then(r=>r.json());
+    const res = await fetch(API+'/conversation/recent?limit=200').then(r=>r.json());
     const convs = res.results || res || [];
-    if (convs.length > 0 && convs[0].id > lastConvId) {
-      lastConvId = convs[0].id;
-      document.getElementById('lastUpdate').textContent = new Date(convs[0].timestamp).toLocaleTimeString('es-UY');
-      fetchData(); // Rebuild with new data
-    }
+    const fresh = convs.filter(c => c.id > lastConvId).sort((a, b) => a.id - b.id);
+    if (!fresh.length) return;
+    if (fresh.length >= 200) { fetchData(); return; } // hueco grande (pestaña dormida): rearmar todo
+    lastConvId = fresh[fresh.length - 1].id;
+    document.getElementById('lastUpdate').textContent = new Date(fresh[fresh.length - 1].timestamp).toLocaleTimeString('es-UY');
+    addConversations(fresh);
+    logsData = fresh.slice().reverse().concat(logsData);
+    if (currentTab === 'graph') updateGraph(true);
+    if (currentTab === 'logs') renderLogs();
   } catch(e) {}
 }
 
@@ -1014,11 +1116,11 @@ document.getElementById('search').addEventListener('input', () => updateGraph())
 
 // Resize
 window.addEventListener('resize', () => {
-  const w = window.innerWidth, h = window.innerHeight;
-  svg.attr('width',w).attr('height',h);
-  simulation.force('center', d3.forceCenter(w/2, h/2));
+  sizeCanvas();
+  simulation.force('center', d3.forceCenter(width/2, height/2));
   simulation.alpha(0.1).restart();
 });
+document.getElementById('graphRange').addEventListener('change', () => updateGraph());
 
 // === Tab Switching ===
 let currentTab = 'graph';
