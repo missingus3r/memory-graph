@@ -115,7 +115,7 @@ import secrets as _secrets
 import sqlite_utils
 
 # ── Config ──
-VERSION = "2.28.0"
+VERSION = "2.28.1"
 DB_PATH = os.environ.get("FRIDAY_DB_PATH", str(Path.home() / ".friday" / "memory.db"))
 PORT = int(os.environ.get("FRIDAY_MEMORY_PORT", "7777"))
 
@@ -695,6 +695,12 @@ def _is_local_request():
 @app.before_request
 def _harness_gate():
     if _is_local_request():
+        return None
+    # El dashboard tiene su propio login con contraseña: /login y /logout pasan
+    # siempre, y con sesión iniciada pasan /graph y las lecturas que hace su JS.
+    if request.path in ("/login", "/logout"):
+        return None
+    if _graph_auth_ok() and request.method == "GET":
         return None
     auth = request.headers.get("Authorization", "")
     if not HARNESS_TOKEN or auth != f"Bearer {HARNESS_TOKEN}":
