@@ -115,7 +115,7 @@ import secrets as _secrets
 import sqlite_utils
 
 # ── Config ──
-VERSION = "2.29.0"
+VERSION = "2.29.1"
 DB_PATH = os.environ.get("FRIDAY_DB_PATH", str(Path.home() / ".friday" / "memory.db"))
 PORT = int(os.environ.get("FRIDAY_MEMORY_PORT", "7777"))
 
@@ -1555,8 +1555,11 @@ def hybrid_search():
             continue
         if week_key not in summaries_cache:
             row = conn2.execute(
-                "SELECT content FROM conversations WHERE role = 'summary' AND metadata LIKE ? LIMIT 1",
-                [f'%"week":"{week_key}"%']
+                # json_extract, no LIKE: json.dumps escribe '"week": "..."' con espacio
+                # y el LIKE sin espacio nunca matcheaba (mismo bug que la proposal #84).
+                "SELECT content FROM conversations WHERE role = 'summary' "
+                "AND json_extract(metadata, '$.week') = ? LIMIT 1",
+                [week_key]
             ).fetchone()
             summaries_cache[week_key] = row[0] if row else None
         if summaries_cache[week_key]:
