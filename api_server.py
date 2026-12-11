@@ -115,7 +115,7 @@ import secrets as _secrets
 import sqlite_utils
 
 # ── Config ──
-VERSION = "2.29.1"
+VERSION = "2.29.2"
 DB_PATH = os.environ.get("FRIDAY_DB_PATH", str(Path.home() / ".friday" / "memory.db"))
 PORT = int(os.environ.get("FRIDAY_MEMORY_PORT", "7777"))
 
@@ -225,6 +225,16 @@ def init_db():
             conn.execute(mig)
         except Exception:
             pass  # Already applied
+
+    # v2.29.2: la categoría de predicciones sobre el dueño se llama «usuario». Las viejas
+    # llevaban su nombre: se migran con el nombre del entorno (nunca escrito en el repo).
+    owner = os.environ.get("FRIDAY_OWNER_NAME", "").strip().lower()
+    if owner:
+        try:
+            conn.execute("UPDATE wm_predictions SET category = 'usuario' WHERE lower(category) = ?", [owner])
+            conn.commit()  # init_db cierra sin commit: los ALTER no lo necesitan, el UPDATE sí
+        except Exception:
+            pass
 
     # v2.13: Phase 3 — performance indexes on frequently-queried foreign keys.
     # plan_tree.goal_id is filtered on goal-detail views; wm_entities.entity_key
@@ -3828,16 +3838,20 @@ def wm_event_list():
     return jsonify({"count": len(results), "events": results})
 
 
-PREDICTION_CATEGORIES = ("bruno", "descargas", "lanzamientos", "sistema", "otros")
+PREDICTION_CATEGORIES = ("usuario", "descargas", "lanzamientos", "sistema", "otros")
+# Nombre del dueño, solo desde el entorno (nunca en el repo): sirve para reconocer en el
+# texto las predicciones sobre él y para migrar la categoría vieja que llevaba su nombre.
+OWNER_NAME = os.environ.get("FRIDAY_OWNER_NAME", "").strip().lower()
 
 
 def _prediction_category(text):
     """v2.28: tipo de prediccion por palabras clave cuando no viene `category`.
-    Medido el 14/09 (insight 366): las predicciones sobre acciones de Bruno salen
+    Medido el 14/09 (insight 366): las predicciones sobre acciones del dueño salen
     sobre-confiadas y el resto sub-confiado; mezcladas, el sesgo global se cancela."""
     t = (text or "").lower()
-    if any(k in t for k in ("bruno", "responde", "pide ", "aprueba", "contesta", "reserva")):
-        return "bruno"
+    keys = ("responde", "pide ", "aprueba", "contesta", "reserva") + ((OWNER_NAME,) if OWNER_NAME else ())
+    if any(k in t for k in keys):
+        return "usuario"
     if any(k in t for k in ("yts", "torrent", "seeds", "descarga", "estreno", "capitulo", "capítulo")):
         return "descargas"
     if any(k in t for k in ("lanza", "publica", "pesos", "release", "modelo", "icann")):
@@ -3950,7 +3964,7 @@ def wm_prediction_create():
         "calibration_scope": cal["scope"],
     }
     if not resolution_source:
-        # v2.28 (pedido de Bruno, 14/10): una prediccion que no se puede comprobar
+        # v2.28 (pedido del dueño, 14/10): una prediccion que no se puede comprobar
         # con una fuente legible no sirve para calibrar (caso .gram, 351).
         resp["warning"] = "sin resolution_source: indicá con qué fuente legible se va a resolver"
     return jsonify(resp)
@@ -3986,7 +4000,7 @@ def wm_prediction_delete(pred_id):
     """Borra una prediccion NO resuelta. Existe porque wm_predictions solo exponia
     POST/GET/PATCH-resolve, asi que una fila creada por error (un probe, un typo)
     no tenia salida por la API: o se resolvia —metiendo una muestra basura en la
-    calibracion— o se borraba a mano de la base. Proposal #80, aprobada por Bruno."""
+    calibracion— o se borraba a mano de la base. Proposal #80, aprobada por el dueño."""
     db = get_db()
     row = db.execute("SELECT resolved FROM wm_predictions WHERE id = ?", [pred_id]).fetchone()
     if not row:
@@ -4679,7 +4693,7 @@ def harness_daily_metrics():
     # con sesgos opuestos se cancelan y el gap queda alto sin que nada parezca mal.
     # Medido el 14/09 con este mismo filtro (resolved_at estricto, n=39, reproduce
     # el gap 0.3899 exacto): sesgo GLOBAL +0.0057, o sea "sin sesgo". Pero por clase,
-    # las predicciones sobre acciones de Bruno (n=24, 38% de acierto) dan +0.1455
+    # las predicciones sobre acciones del dueño (n=24, 38% de acierto) dan +0.1455
     # — SOBRE-confianza — y el resto (n=15, 87% de acierto) da -0.2179, SUB-confianza.
     # El offset global de /wm/prediction esta ajustado sobre esa mezcla, asi que a
     # una clase la corrige y a la otra la empeora. Sin el signo eso es invisible.
